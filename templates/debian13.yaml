@@ -1,0 +1,6 @@
+#cloud-config
+# desc: Debian 13 nue
+# image: debian13
+# mem: 1024
+# cpus: 2
+# disk: 20G

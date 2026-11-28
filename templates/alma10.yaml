@@ -1,0 +1,6 @@
+#cloud-config
+# desc: AlmaLinux 10 nue
+# image: alma10
+# mem: 2048
+# cpus: 2
+# disk: 20G

@@ -1,0 +1,6 @@
+#cloud-config
+# desc: Ubuntu 24.04 nue
+# image: ubuntu2404
+# mem: 2048
+# cpus: 2
+# disk: 20G

@@ -1,0 +1,4 @@
+# Etat local : images telechargees, VM, config SSH generee
+/images/
+/machines/
+/ssh_config

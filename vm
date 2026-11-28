@@ -1,0 +1,343 @@
+#!/bin/bash
+# vm — petites VM QEMU/KVM jetables, creees depuis un template cloud-init.
+#
+#   vm new <nom> [-t template] [-m Mo] [-c cpus] [-d taille] [-p hote:invite]...
+#   vm up|down|reset|rm|ssh|console|wait <nom>
+#   vm ls | templates | images
+#
+# Aucun sudo : reseau en mode utilisateur, SSH redirige sur 127.0.0.1:<port>.
+# Chaque VM vit dans machines/<nom>/, son disque est un overlay sur une image
+# de base partagee (images/), donc creer ou remettre a zero est instantane.
+set -euo pipefail
+
+ROOT=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+IMAGES=$ROOT/images
+TEMPLATES=$ROOT/templates
+MACHINES=$ROOT/machines
+SSHCFG=$ROOT/ssh_config
+
+DOMAIN=${VM_DOMAIN:-lab.local}
+VMUSER=${VM_USER:-$USER}
+DEFAULT_TEMPLATE=${VM_TEMPLATE:-alma9}
+PORT_BASE=2222
+
+# Fedora/Debian : qemu-system-x86_64 et genisoimage. RHEL/Alma : qemu-kvm et xorriso.
+QEMU=$(command -v qemu-system-x86_64 || { [ -x /usr/libexec/qemu-kvm ] && echo /usr/libexec/qemu-kvm; } || true)
+MKISO=$(command -v genisoimage || command -v mkisofs || command -v xorrisofs || true)
+
+die()  { echo "vm: $*" >&2; exit 1; }
+info() { printf '\033[1m== %s\033[0m\n' "$*"; }
+
+# Notification de bureau, seulement s'il y a un bureau (rien sur un serveur).
+notify() {
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v notify-send >/dev/null || return 0
+  notify-send "${@:1:$#-1}" vm "${!#}" 2>/dev/null || true
+}
+
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+# ---------------------------------------------------------------- utilitaires
+
+check_name() {
+  [[ $1 =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] ||
+    die "nom invalide '$1' (minuscules, chiffres, tirets)"
+}
+
+# Charge machines/<nom>/vm.conf : TEMPLATE IMAGE MEM CPUS DISK PORT FWD
+load() {
+  [ $# -ge 1 ] || usage 1
+  name=$1; check_name "$name"
+  D=$MACHINES/$name
+  [ -f "$D/vm.conf" ] || die "VM inconnue : $name (voir 'vm ls')"
+  # shellcheck disable=SC1091
+  . "$D/vm.conf"
+}
+
+running() {
+  local pid
+  [ -f "$D/pid" ] || return 1
+  pid=$(cat "$D/pid")
+  [ -r "/proc/$pid/cmdline" ] && grep -qa qemu "/proc/$pid/cmdline"
+}
+
+tpl_get() { sed -n "s/^# *$2: *//p" "$1" | head -1; }
+
+ssh_key() {
+  local k
+  for k in "${VM_SSH_KEY:-}" ~/.ssh/id_ed25519.pub ~/.ssh/id_ecdsa.pub ~/.ssh/id_rsa.pub; do
+    [ -n "$k" ] && [ -f "$k" ] && { cat "$k"; return; }
+  done
+  die "aucune cle publique SSH trouvee (ssh-keygen, ou VM_SSH_KEY=chemin.pub)"
+}
+
+_ssh() { ssh -F "$SSHCFG" "$@"; }
+
+free_port() {
+  local used p=$PORT_BASE
+  used=$( { cat "$MACHINES"/*/vm.conf 2>/dev/null | sed -n 's/^PORT=//p'
+            ss -Htln | awk '{print $4}' | sed 's/.*://'; } | sort -u)
+  while grep -qx "$p" <<<"$used"; do p=$((p + 1)); done
+  echo "$p"
+}
+
+# Regenere ssh_config a partir des VM existantes.
+write_sshcfg() {
+  local c
+  {
+    echo "# Genere par vm. Pour utiliser 'ssh <nom>' partout :"
+    echo "#   Include $SSHCFG      (en tete de ~/.ssh/config)"
+    for c in "$MACHINES"/*/vm.conf; do
+      [ -f "$c" ] || continue
+      ( . "$c"; d=$(dirname "$c")
+        printf '\nHost %s\n  HostName 127.0.0.1\n  Port %s\n  User %s\n' "$(basename "$d")" "$PORT" "$VMUSER"
+        printf '  UserKnownHostsFile %s/known_hosts\n  StrictHostKeyChecking accept-new\n  LogLevel ERROR\n' "$d" )
+    done
+  } > "$SSHCFG"
+}
+
+ensure_image() {
+  local img=$1 url f=$IMAGES/$1.qcow2
+  [ -f "$f" ] && return
+  url=$(awk -v n="$img" '$1==n {print $2}' "$ROOT/images.conf")
+  [ -n "$url" ] || die "image '$img' absente de images.conf"
+  info "telechargement de l'image $img"
+  mkdir -p "$IMAGES"
+  curl -fL --progress-bar -o "$f.part" "$url" || { rm -f "$f.part"; die "telechargement echoue : $url"; }
+  mv "$f.part" "$f"; chmod 444 "$f"
+}
+
+# Disque neuf + seed cloud-init neuf (nouvel instance-id => cloud-init rejoue).
+make_instance() {
+  local tpl=$TEMPLATES/$TEMPLATE.yaml
+  [ -f "$tpl" ] || die "template introuvable : $tpl"
+  ensure_image "$IMAGE"
+  rm -f "$D/disk.qcow2" "$D/known_hosts"
+  qemu-img create -q -f qcow2 -F qcow2 -b "../../images/$IMAGE.qcow2" "$D/disk.qcow2" "$DISK"
+
+  cat > "$D/meta-data" <<EOF
+instance-id: $name-$(date +%s)
+local-hostname: $name
+EOF
+  {
+    cat <<EOF
+#cloud-config
+# Genere par vm depuis templates/$TEMPLATE.yaml — ne pas editer ici.
+hostname: $name
+fqdn: $name.$DOMAIN
+manage_etc_hosts: true
+ssh_pwauth: false
+users:
+  - name: $VMUSER
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    ssh_authorized_keys:
+      - $(ssh_key)
+
+EOF
+    { grep -v -e '^#cloud-config' -e '^# *[a-z_]*: ' "$tpl" || true; } |
+      sed -e "s/@USER@/$VMUSER/g" -e "s/@NAME@/$name/g" -e "s/@FQDN@/$name.$DOMAIN/g"
+  } > "$D/user-data"
+  ( cd "$D" && "$MKISO" -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data 2>/dev/null ) ||
+    die "creation du seed cloud-init echouee ($MKISO)"
+}
+
+start() {
+  local fwd="hostfwd=tcp:127.0.0.1:$PORT-:22" f
+  for f in $FWD; do fwd+=",hostfwd=tcp:127.0.0.1:${f%%:*}-:${f##*:}"; done
+  : > "$D/console.log"
+  "$QEMU" \
+    -name "$name" -machine q35 \
+    -enable-kvm -cpu host -smp "$CPUS" -m "$MEM" \
+    -drive "file=$D/disk.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$D/seed.iso,if=virtio,format=raw,readonly=on" \
+    -netdev "user,id=n0,hostname=$name,$fwd" \
+    -device virtio-net-pci,netdev=n0 \
+    -device virtio-rng-pci \
+    -display none -daemonize -pidfile "$D/pid" \
+    -serial "file:$D/console.log" \
+    </dev/null >"$D/qemu.log" 2>&1 ||
+    { cat "$D/qemu.log" >&2; die "qemu n'a pas demarre"; }
+}
+
+# Attend SSH, puis la fin de cloud-init, et dit clairement si c'est bon.
+wait_ready() {
+  local t0=$SECONDS i rc out
+  printf 'attente SSH (port %s) ' "$PORT"
+  for i in $(seq 1 120); do
+    _ssh -o BatchMode=yes -o ConnectTimeout=3 "$name" true 2>/dev/null && break
+    running || { echo; die "qemu s'est arrete, voir $D/console.log"; }
+    [ "$i" -lt 120 ] || { echo; die "SSH injoignable apres $((SECONDS - t0))s, voir $D/console.log"; }
+    printf .; sleep 2
+  done
+  echo " ok ($((SECONDS - t0))s)"
+
+  # Sondage plutot que 'status --wait' : sans root celui-ci peut bloquer sans
+  # fin, et une coupure SSH (sshd relance par cloud-init) ne doit pas tout casser.
+  printf 'attente fin du provisionnement cloud-init '
+  local t1=$SECONDS limit=${VM_TIMEOUT:-1200}
+  while :; do
+    rc=0
+    out=$(_ssh -o BatchMode=yes -o ConnectTimeout=5 "$name" 'sudo cloud-init status' 2>/dev/null) || rc=$?
+    out=$(sed -n 's/^status: *//p' <<<"$out")
+    case $out in
+      ''|running|'not started'|'not run') ;;        # pas fini (ou SSH coupe) : on continue
+      *) break ;;
+    esac
+    running || { echo; die "qemu s'est arrete, voir $D/console.log"; }
+    [ $((SECONDS - t1)) -lt "$limit" ] || { echo; die "toujours en cours apres ${limit}s (vm console $name ; VM_TIMEOUT pour attendre plus)"; }
+    printf .; sleep 3
+  done
+  printf ' '
+  local dur=$((SECONDS - t0))
+  case $rc in
+    0) echo "ok"; msg="VM $name prete en ${dur}s" ;;
+    2) echo "termine avec avertissements"
+       _ssh "$name" 'sudo cloud-init status --long' 2>&1 | sed 's/^/    /'
+       msg="VM $name prete en ${dur}s (avertissements cloud-init)" ;;
+    *) echo "ECHEC ($out)"
+       _ssh "$name" 'sudo cloud-init status --long; echo; sudo tail -25 /var/log/cloud-init-output.log' 2>&1 | sed 's/^/    /' || true
+       notify -u critical "Provisionnement de $name en echec"
+       die "provisionnement de $name en echec (la VM tourne : vm ssh $name)" ;;
+  esac
+  info "$msg"
+  echo "  ssh        : vm ssh $name     (ou : ssh -F $SSHCFG $name)"
+  echo "  template   : $TEMPLATE ($IMAGE, $MEM Mo, $CPUS cpu, disque $DISK)"
+  for f in $FWD; do echo "  redirection: 127.0.0.1:${f%%:*} -> invite:${f##*:}"; done
+  notify "$msg"
+}
+
+stop() {   # stop [--force]
+  running || { rm -f "$D/pid"; return 0; }
+  local pid i; pid=$(cat "$D/pid")
+  if [ "${1:-}" != --force ]; then
+    _ssh -o BatchMode=yes -o ConnectTimeout=3 "$name" 'sudo poweroff' 2>/dev/null || true
+    for i in $(seq 1 30); do running || break; sleep 1; done
+  fi
+  running && kill "$pid" 2>/dev/null
+  for i in 1 2 3 4 5; do running || break; sleep 1; done
+  rm -f "$D/pid"
+}
+
+# ------------------------------------------------------------------ commandes
+
+cmd_new() {
+  local tpl=$DEFAULT_TEMPLATE mem='' cpus='' disk='' fwd=() tf
+  name=''
+  while (($#)); do
+    case $1 in
+      -t|--template) tpl=${2:?}; shift 2 ;;
+      -m|--mem)      mem=${2:?}; shift 2 ;;
+      -c|--cpus)     cpus=${2:?}; shift 2 ;;
+      -d|--disk)     disk=${2:?}; shift 2 ;;
+      -p|--publish)  [[ ${2:-} =~ ^[0-9]+:[0-9]+$ ]] || die "-p attend hote:invite, ex. 8080:80"
+                     fwd+=("$2"); shift 2 ;;
+      -*)            die "option inconnue : $1" ;;
+      *)             [ -z "$name" ] || die "un seul nom attendu"; name=$1; shift ;;
+    esac
+  done
+  [ -n "$name" ] || usage 1
+  check_name "$name"
+  D=$MACHINES/$name
+  [ ! -e "$D" ] || die "la VM $name existe deja (vm up $name, vm reset $name, vm rm $name)"
+  tf=$TEMPLATES/$tpl.yaml
+  [ -f "$tf" ] || die "template inconnu : $tpl (voir 'vm templates')"
+
+  TEMPLATE=$tpl
+  IMAGE=$(tpl_get "$tf" image); [ -n "$IMAGE" ] || die "$tf : en-tete '# image:' manquant"
+  MEM=${mem:-$(tpl_get "$tf" mem)};    MEM=${MEM:-2048}
+  CPUS=${cpus:-$(tpl_get "$tf" cpus)}; CPUS=${CPUS:-2}
+  DISK=${disk:-$(tpl_get "$tf" disk)}; DISK=${DISK:-20G}
+  PORT=$(free_port)
+  FWD=${fwd[*]:-}
+
+  ensure_image "$IMAGE"
+  mkdir -p "$D"
+  printf 'TEMPLATE=%q\nIMAGE=%q\nMEM=%q\nCPUS=%q\nDISK=%q\nPORT=%q\nFWD=%q\n' \
+    "$TEMPLATE" "$IMAGE" "$MEM" "$CPUS" "$DISK" "$PORT" "$FWD" > "$D/vm.conf"
+  info "creation de $name (template $TEMPLATE)"
+  make_instance
+  write_sshcfg
+  start
+  wait_ready
+}
+
+cmd_up() {
+  load "$@"
+  if running; then echo "$name tourne deja"; else info "demarrage de $name"; start; fi
+  wait_ready
+}
+
+cmd_down()  { load "$@"; running || { echo "$name est deja arretee"; return; }; stop; echo "$name arretee"; }
+
+cmd_reset() {
+  load "$@"
+  info "remise a zero de $name (template $TEMPLATE)"
+  stop --force
+  make_instance
+  start
+  wait_ready
+}
+
+cmd_rm() {
+  local yes='' a rep
+  for a in "$@"; do [ "$a" = -y ] && yes=1; done
+  set -- "${@/#-y/}"; for a in "$@"; do [ -n "$a" ] && { set -- "$a"; break; }; done
+  load "$@"
+  if [ -z "$yes" ]; then
+    read -r -p "Supprimer la VM $name et son disque ? [o/N] " rep
+    [[ $rep =~ ^[oOyY] ]] || { echo "annule"; return; }
+  fi
+  stop --force
+  rm -rf "$D"
+  write_sshcfg
+  echo "$name supprimee"
+}
+
+cmd_ssh()     { load "$@"; shift; running || die "$name est arretee (vm up $name)"; exec ssh -F "$SSHCFG" "$name" "$@"; }
+cmd_wait()    { load "$@"; running || die "$name est arretee"; wait_ready; }
+cmd_console() { load "$@"; exec tail -n 40 -f "$D/console.log"; }
+
+cmd_ls() {
+  local c
+  printf '%-18s %-8s %-6s %-18s %-8s %-5s %s\n' NOM ETAT PORT TEMPLATE MEM CPU DISQUE
+  for c in "$MACHINES"/*/vm.conf; do
+    [ -f "$c" ] || continue
+    D=$(dirname "$c"); name=$(basename "$D"); . "$c"
+    printf '%-18s %-8s %-6s %-18s %-8s %-5s %s\n' "$name" "$(running && echo active || echo arretee)" \
+      "$PORT" "$TEMPLATE" "$MEM" "$CPUS" "$(du -h "$D/disk.qcow2" 2>/dev/null | cut -f1)/$DISK"
+  done
+}
+
+cmd_templates() {
+  local t
+  printf '%-18s %-12s %-7s %-4s %-6s %s\n' TEMPLATE IMAGE MEM CPU DISQUE DESCRIPTION
+  for t in "$TEMPLATES"/*.yaml; do
+    [ -f "$t" ] || continue
+    printf '%-18s %-12s %-7s %-4s %-6s %s\n' "$(basename "$t" .yaml)" "$(tpl_get "$t" image)" \
+      "$(tpl_get "$t" mem)" "$(tpl_get "$t" cpus)" "$(tpl_get "$t" disk)" "$(tpl_get "$t" desc)"
+  done
+}
+
+cmd_images() {
+  local n url
+  printf '%-12s %-10s %s\n' IMAGE LOCALE URL
+  while read -r n url; do
+    [[ -z $n || $n == \#* ]] && continue
+    printf '%-12s %-10s %s\n' "$n" "$([ -f "$IMAGES/$n.qcow2" ] && du -hL "$IMAGES/$n.qcow2" | cut -f1 || echo -)" "$url"
+  done < "$ROOT/images.conf"
+}
+
+[ -n "$QEMU" ]  || die "QEMU introuvable (paquet qemu-system-x86 ou qemu-kvm-core)"
+[ -n "$MKISO" ] || die "aucun outil ISO (paquet genisoimage ou xorriso)"
+[ -w /dev/kvm ] || die "/dev/kvm inaccessible : pas de virtualisation materielle ici"
+mkdir -p "$MACHINES"
+cmd=${1:-help}; shift || true
+case $cmd in
+  new|up|down|reset|rm|ssh|wait|console|ls|templates|images) "cmd_$cmd" "$@" ;;
+  start) cmd_up "$@" ;;
+  stop)  cmd_down "$@" ;;
+  list)  cmd_ls ;;
+  help|-h|--help) usage ;;
+  *) echo "vm: commande inconnue '$cmd'" >&2; usage 1 ;;
+esac

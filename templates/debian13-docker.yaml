@@ -1,0 +1,14 @@
+#cloud-config
+# desc: Debian 13 + docker, utilisateur dans le groupe docker
+# image: debian13
+# mem: 2048
+# cpus: 2
+# disk: 20G
+
+package_update: true
+packages:
+  - docker.io
+  - docker-cli
+  - git
+runcmd:
+  - usermod -aG docker @USER@
